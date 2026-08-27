@@ -1,24 +1,33 @@
-import requests
 import streamlit as st
-import fitz
-from docx import Document
-import os
-import re
+import requests
 
-# -----------------------------
-# Page Configuration
-# -----------------------------
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
 st.set_page_config(
     page_title="AI Knowledge Assistant",
     page_icon="🤖",
     layout="wide"
 )
 
-# -----------------------------
-# Custom Styling
-# -----------------------------
-st.markdown("""
-<style>
+
+# ============================================================
+# N8N WEBHOOK
+# ============================================================
+
+N8N_INGEST_URL = st.secrets["N8N_INGEST_URL"]
+
+
+# ============================================================
+# CUSTOM CSS
+# ============================================================
+
+st.markdown(
+    """
+    <style>
+
     .main-title {
         font-size: 42px;
         font-weight: 700;
@@ -27,232 +36,264 @@ st.markdown("""
 
     .subtitle {
         font-size: 18px;
-        color: #666;
+        color: #888;
         margin-bottom: 30px;
     }
 
-    .source-box {
-        padding: 15px;
-        border-radius: 10px;
-        background-color: #f5f5f5;
-        margin-top: 10px;
-    }
-</style>
-""", unsafe_allow_html=True)
+    </style>
+    """,
+    unsafe_allow_html=True
+)
 
 
-# -----------------------------
-# Text Extraction
-# -----------------------------
-def extract_pdf(file):
-    text = ""
+# ============================================================
+# SESSION STATE
+# ============================================================
 
-    pdf = fitz.open(stream=file.read(), filetype="pdf")
-
-    pages = []
-
-    for page_number, page in enumerate(pdf, start=1):
-        page_text = page.get_text()
-
-        pages.append({
-            "page": page_number,
-            "text": page_text
-        })
-
-        text += page_text + "\n"
-
-    return text, pages
-
-
-def extract_docx(file):
-    document = Document(file)
-
-    text = ""
-
-    for paragraph in document.paragraphs:
-        text += paragraph.text + "\n"
-
-    return text
-
-
-def extract_txt(file):
-    return file.read().decode("utf-8")
-
-
-# -----------------------------
-# Text Cleaning
-# -----------------------------
-def clean_text(text):
-
-    text = re.sub(r'\n+', '\n', text)
-    text = re.sub(r'[ \t]+', ' ', text)
-
-    return text.strip()
-
-
-# -----------------------------
-# Simple Chunking
-# -----------------------------
-def chunk_text(text, chunk_size=1000, overlap=200):
-
-    chunks = []
-
-    start = 0
-
-    while start < len(text):
-
-        end = start + chunk_size
-
-        chunk = text[start:end]
-
-        chunks.append(chunk.strip())
-
-        start += chunk_size - overlap
-
-    return chunks
-
-
-# -----------------------------
-# Session State
-# -----------------------------
 if "documents" not in st.session_state:
     st.session_state.documents = []
 
+if "processed_files" not in st.session_state:
+    st.session_state.processed_files = set()
 
-# -----------------------------
-# Header
-# -----------------------------
+
+# ============================================================
+# SEND FILE TO N8N
+# ============================================================
+
+def send_document_to_n8n(uploaded_file):
+
+    try:
+
+        file_bytes = uploaded_file.getvalue()
+
+        files = {
+            "data": (
+                uploaded_file.name,
+                file_bytes,
+                uploaded_file.type or "application/pdf"
+            )
+        }
+
+        response = requests.post(
+            N8N_INGEST_URL,
+            files=files,
+            timeout=120
+        )
+
+        response.raise_for_status()
+
+        return {
+            "success": True,
+            "data": response.json()
+        }
+
+    except requests.exceptions.Timeout:
+
+        return {
+            "success": False,
+            "error": "Request timed out while waiting for n8n."
+        }
+
+    except requests.exceptions.ConnectionError:
+
+        return {
+            "success": False,
+            "error": "Could not connect to the n8n webhook."
+        }
+
+    except requests.exceptions.HTTPError as e:
+
+        return {
+            "success": False,
+            "error": f"n8n returned HTTP error: {e}"
+        }
+
+    except ValueError:
+
+        return {
+            "success": False,
+            "error": "n8n returned a response that was not valid JSON."
+        }
+
+    except Exception as e:
+
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+
+# ============================================================
+# HEADER
+# ============================================================
+
 st.markdown(
     '<div class="main-title">🤖 AI Knowledge Assistant</div>',
     unsafe_allow_html=True
 )
 
 st.markdown(
-    '<div class="subtitle">Upload documents and ask questions from your knowledge base.</div>',
+    '<div class="subtitle">'
+    'Upload documents and ask questions from your knowledge base.'
+    '</div>',
     unsafe_allow_html=True
 )
 
 
-# -----------------------------
-# Sidebar
-# -----------------------------
+# ============================================================
+# SIDEBAR
+# ============================================================
+
 with st.sidebar:
 
     st.header("📚 Knowledge Base")
 
     uploaded_files = st.file_uploader(
-        "Upload documents",
-        type=["pdf", "docx", "txt"],
-        accept_multiple_files=True
+        "Upload PDF documents",
+        type=["pdf"],
+        accept_multiple_files=True,
+        help="PDF files are currently processed through the n8n ingestion workflow."
     )
 
-    if uploaded_files:
 
-        for file in uploaded_files:
+# ============================================================
+# PROCESS UPLOADS
+# ============================================================
 
-            # Avoid processing same file repeatedly
-            existing_names = [
-                doc["name"]
-                for doc in st.session_state.documents
-            ]
+if uploaded_files:
 
-            if file.name not in existing_names:
+    for uploaded_file in uploaded_files:
 
-                try:
+        file_name = uploaded_file.name
 
-                    if file.name.lower().endswith(".pdf"):
+        # Prevent the same file from being sent repeatedly
+        if file_name in st.session_state.processed_files:
+            continue
 
-                        raw_text, pages = extract_pdf(file)
+        with st.spinner(f"Sending {file_name} to n8n..."):
 
-                    elif file.name.lower().endswith(".docx"):
+            result = send_document_to_n8n(uploaded_file)
 
-                        raw_text = extract_docx(file)
-                        pages = []
+        if result["success"]:
 
-                    elif file.name.lower().endswith(".txt"):
+            response_data = result["data"]
 
-                        raw_text = extract_txt(file)
-                        pages = []
+            chunks = response_data.get("chunks", [])
 
-                    else:
+            st.session_state.documents.append(
+                {
+                    "name": file_name,
+                    "chunks": chunks,
+                    "response": response_data
+                }
+            )
 
-                        continue
+            st.session_state.processed_files.add(file_name)
 
-                    cleaned_text = clean_text(raw_text)
+            st.success(
+                f"✅ {file_name} processed successfully."
+            )
 
-                    chunks = chunk_text(cleaned_text)
+        else:
 
-                    st.session_state.documents.append({
-                        "name": file.name,
-                        "text": cleaned_text,
-                        "chunks": chunks,
-                        "pages": pages
-                    })
+            st.error(
+                f"❌ Failed to process {file_name}"
+            )
 
-                except Exception as e:
-
-                    st.error(
-                        f"Error processing {file.name}: {e}"
-                    )
+            st.error(
+                result["error"]
+            )
 
 
-# -----------------------------
-# Display Documents
-# -----------------------------
+# ============================================================
+# UPLOADED DOCUMENTS
+# ============================================================
+
 st.subheader("📄 Uploaded Documents")
 
 if st.session_state.documents:
 
-    for doc in st.session_state.documents:
+    for document in st.session_state.documents:
 
-        with st.expander(f"📄 {doc['name']}"):
+        with st.expander(
+            f"📄 {document['name']}",
+            expanded=False
+        ):
 
-            col1, col2, col3 = st.columns(3)
+            chunks = document["chunks"]
+
+            col1, col2 = st.columns(2)
 
             with col1:
+
                 st.metric(
-                    "Characters",
-                    len(doc["text"])
+                    "Chunks Created",
+                    len(chunks)
                 )
 
             with col2:
+
                 st.metric(
-                    "Chunks",
-                    len(doc["chunks"])
+                    "Processed By",
+                    "n8n"
                 )
 
-            with col3:
+            st.write("### 🔎 Generated Chunks")
 
-                if doc["pages"]:
-                    st.metric(
-                        "Pages",
-                        len(doc["pages"])
-                    )
-                else:
-                    st.metric(
-                        "Pages",
+            if chunks:
+
+                for chunk in chunks[:5]:
+
+                    chunk_id = chunk.get(
+                        "chunk_id",
                         "N/A"
                     )
 
-            st.write("### Extracted Text")
+                    chunk_text = chunk.get(
+                        "text",
+                        ""
+                    )
 
-            st.text_area(
-                "Preview",
-                doc["text"][:3000],
-                height=200,
-                key=f"preview_{doc['name']}"
-            )
+                    chunk_size = chunk.get(
+                        "chunk_size",
+                        len(chunk_text)
+                    )
+
+                    st.markdown(
+                        f"**Chunk {chunk_id}** "
+                        f"({chunk_size} characters)"
+                    )
+
+                    st.text(
+                        chunk_text[:1000]
+                    )
+
+                    st.divider()
+
+                if len(chunks) > 5:
+
+                    st.info(
+                        f"Showing first 5 of {len(chunks)} chunks."
+                    )
+
+            else:
+
+                st.warning(
+                    "n8n returned no chunks."
+                )
 
 else:
 
     st.info(
-        "Upload a PDF, DOCX, or TXT file from the sidebar."
+        "Upload a PDF from the sidebar to begin."
     )
 
 
-# -----------------------------
-# Question Section
-# -----------------------------
+# ============================================================
+# QUESTION SECTION
+# ============================================================
+
 st.divider()
 
 st.subheader("💬 Ask Your Knowledge Base")
@@ -262,36 +303,42 @@ question = st.text_input(
     placeholder="e.g. What is the main topic of this document?"
 )
 
-if st.button("🔍 Ask", type="primary"):
+
+if st.button(
+    "🔍 Ask",
+    type="primary"
+):
 
     if not question:
 
-        st.warning("Please enter a question.")
+        st.warning(
+            "Please enter a question."
+        )
 
     elif not st.session_state.documents:
 
-        st.warning("Please upload at least one document.")
+        st.warning(
+            "Please upload at least one document first."
+        )
 
     else:
 
         st.info(
-            "Document retrieval will be connected next using "
-            "embeddings + Qdrant + n8n."
+            "The question-answering RAG workflow will be connected next."
         )
 
         st.write("### Your Question")
 
         st.write(question)
 
-        st.write("### Retrieved Context")
+        st.write("### 🔎 Retrieved Context")
 
         st.write(
-            "⏳ Qdrant retrieval will appear here."
+            "Qdrant retrieval will appear here."
         )
 
         st.write("### 🤖 Answer")
 
         st.write(
-            "The LLM answer will appear here after we connect "
-            "the RAG pipeline."
+            "The LLM answer will appear here."
         )

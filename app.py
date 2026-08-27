@@ -1,3 +1,4 @@
+import requests
 import streamlit as st
 import fitz
 from docx import Document
